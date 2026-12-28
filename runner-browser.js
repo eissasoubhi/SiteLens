@@ -79,7 +79,7 @@ async function applyViewport(profile) {
   await sleep(220);
 }
 
-async function primeLazyContent() {
+async function primeLazyContent(maxScrollHeight = 2400) {
   if (!config.lazyScroll) return;
   try {
     await evaluate(`(async () => {
@@ -88,12 +88,12 @@ async function primeLazyContent() {
       let stable = 0, prev = 0;
       for (let i=0; i<20; i++) {
         const h = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0);
-        const maxY = Math.max(0, h - innerHeight);
+        const maxY = Math.max(0, Math.min(h, ${Math.max(1, Math.floor(maxScrollHeight))}) - innerHeight);
         window.scrollTo(0, Math.min(maxY, (i+1) * Math.round(innerHeight * .82)));
         await sleep(100);
         if (h === prev && scrollY >= maxY) stable++; else stable = 0;
         prev = h;
-        if (stable >= 2) break;
+        if (stable >= 2 || h > ${Math.max(1, Math.floor(maxScrollHeight))}) break;
       }
       window.scrollTo(0,0); await sleep(140); return true;
     })()`, true);
