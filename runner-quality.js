@@ -111,67 +111,108 @@ async function responsiveAudit(profile) {
   return { ...result, expectedViewport: expected, viewportMismatch: mismatch };
 }
 
+// Bound raster allocation before CDP is called, not after PNG encoding.
+const SCREENSHOT_LIMITS = Object.freeze({
+  maxCssHeight: 2400,
+  maxDeviceDimension: 4096,
+  maxDevicePixels: 6_000_000,
+  maxImageBytes: 8 * 1024 * 1024,
+  maxRunBytes: 96 * 1024 * 1024
+});
+let retainedScreenshotBytes = 0;
+
+function boundedScreenshotClip(info, content, fallback = false) {
+  const dpr = Math.max(1, Number(info.viewport.devicePixelRatio) || 1);
+  const vw = Math.floor(Number(info.viewport.width));
+  const vh = Math.floor(Number(info.viewport.height));
+  if (![dpr, vw, vh].every(Number.isFinite) || vw < 1 || vh < 1) {
+    throw new Error('Invalid viewport dimensions; refusing unsafe screenshot');
+  }
+  const docHeight = Math.max(vh, Math.ceil(Number(content?.height) || 0), Math.ceil(Number(info.document?.height) || 0));
+  const maxDimension = Math.floor(SCREENSHOT_LIMITS.maxDeviceDimension / dpr);
+  const maxPixels = Math.floor(SCREENSHOT_LIMITS.maxDevicePixels / (dpr * dpr));
+  if (maxDimension < 1 || maxPixels < 1) throw new Error('Viewport exceeds screenshot budget');
+  const width = Math.min(vw, maxDimension, maxPixels);
+  const height = Math.min(docHeight, SCREENSHOT_LIMITS.maxCssHeight, maxDimension, Math.floor(maxPixels / width), fallback ? Math.min(vh, 900) : docHeight);
+  return { clip: { x: 0, y: 0, width, height, scale: 1 }, documentHeight: docHeight, truncated: height < docHeight || width < vw };
+}
+
+function checkedScreenshotBytes(data, remaining) {
+  if (typeof data !== 'string' || !data.length) throw new Error('Chrome returned no screenshot data');
+  const limit = Math.min(SCREENSHOT_LIMITS.maxImageBytes, remaining);
+  if (data.length > 4 * Math.ceil(limit / 3)) throw new Error('Screenshot exceeds encoded byte budget');
+  const bytes = base64ToBytes(data);
+  if (!isPng(bytes) || bytes.length < 24 || bytes.length > limit ||
+      bytes[12] !== 73 || bytes[13] !== 72 || bytes[14] !== 68 || bytes[15] !== 82) {
+    throw new Error('Invalid PNG or screenshot byte budget exceeded');
+  }
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = header.getUint32(16), height = header.getUint32(20);
+  if (!width || !height || width > SCREENSHOT_LIMITS.maxDeviceDimension || height > SCREENSHOT_LIMITS.maxDeviceDimension || width * height > SCREENSHOT_LIMITS.maxDevicePixels) {
+    throw new Error('PNG dimensions exceed screenshot pixel budget');
+  }
+  return { bytes, width, height };
+}
+
 async function captureScreenshot(profile, folder) {
   await applyViewport(profile);
-  await primeLazyContent();
-  // Lazy-load priming and sticky elements can leave the document in a transient
-  // scrolled state. Reset once more immediately before the audit/capture.
+  const before = await pageInfo();
+  if (before.document.height <= SCREENSHOT_LIMITS.maxCssHeight) await primeLazyContent(SCREENSHOT_LIMITS.maxCssHeight);
   try { await evaluate(`window.scrollTo(0, 0); true`); } catch {}
   await sleep(Math.min(500, Math.max(120, Math.round(config.settleMs / 3))));
   const info = await pageInfo();
   const responsive = await responsiveAudit(profile);
-
-  let shot = null;
+  const metadata = {
+    profile: profile.id, label: profile.label, viewport: info.viewport,
+    expectedViewport: responsive.expectedViewport, viewportMismatch: responsive.viewportMismatch,
+    document: info.document, responsiveAudit: responsive
+  };
+  if (retainedScreenshotBytes >= SCREENSHOT_LIMITS.maxRunBytes) {
+    return { ...metadata, status: 'skipped', reason: 'run-screenshot-byte-budget', file: null };
+  }
   let layout = null;
-  let captureMethod = 'layout-metrics-viewport-width-clip';
-  try {
-    layout = await command('Page.getLayoutMetrics');
-    const content = layout?.cssContentSize || layout?.contentSize;
-    // A full-page image wider than the emulated viewport hides the fact that the
-    // page overflows. Keep the PNG at viewport width and expose overflow in data.
-    const width = Math.max(1, Math.ceil(info.viewport.width || profile.width || content?.width || info.document.width));
-    const height = Math.max(1, Math.ceil(content?.height || info.document.height || info.viewport.height));
-    shot = await command('Page.captureScreenshot', {
-      format: 'png',
-      fromSurface: true,
-      captureBeyondViewport: true,
-      optimizeForSpeed: false,
-      clip: { x: 0, y: 0, width, height, scale: 1 }
+  try { layout = await command('Page.getLayoutMetrics'); } catch {}
+  const content = layout?.cssContentSize || layout?.contentSize;
+  let plan = boundedScreenshotClip(info, content);
+  let captureMethod = 'bounded-layout-clip';
+  const capture = async () => {
+    const shot = await command('Page.captureScreenshot', {
+      format: 'png', fromSurface: true, captureBeyondViewport: true,
+      optimizeForSpeed: true, clip: plan.clip
     });
+    return checkedScreenshotBytes(shot?.data, SCREENSHOT_LIMITS.maxRunBytes - retainedScreenshotBytes);
+  };
+  let result;
+  try {
+    result = await capture();
   } catch (firstError) {
-    captureMethod = 'capture-beyond-viewport-fallback';
     report.errors.push({ page:safeUrl(info.href || ''), type:'screenshot-retry', profile:profile.id, message:redactText(firstError?.message || String(firstError)) });
+    captureMethod = 'bounded-viewport-retry';
+    plan = boundedScreenshotClip(info, content, true);
     await sleep(250);
     try { await evaluate(`window.scrollTo(0, 0); true`); } catch {}
-    shot = await command('Page.captureScreenshot', { format:'png', fromSurface:true, captureBeyondViewport:true, optimizeForSpeed:false });
+    try { result = await capture(); }
+    catch (error) {
+      return { ...metadata, status:'failed', reason:redactText(error?.message || String(error)), file:null, clip:plan.clip, documentHeight:plan.documentHeight };
+    }
   }
-
-  if (!shot?.data) throw new Error(`Chrome did not return screenshot data for ${profile.id}`);
-  const bytes = base64ToBytes(shot.data);
-  if (!isPng(bytes)) throw new Error(`Invalid PNG returned by Chrome for ${profile.id}`);
-
   const filename = `${folder}/screenshots/${profile.id}.png`;
-  zip.add(filename, bytes);
+  zip.add(filename, result.bytes);
+  retainedScreenshotBytes += result.bytes.length;
   stats.captures += 1;
   return {
-    file: filename,
-    profile: profile.id,
-    label: profile.label,
-    byteLength: bytes.length,
-    captureMethod,
-    viewport: info.viewport,
-    expectedViewport: responsive.expectedViewport,
-    viewportMismatch: responsive.viewportMismatch,
-    document: info.document,
-    responsiveAudit: responsive,
-    layoutContentSize: layout?.cssContentSize || layout?.contentSize || null
+    ...metadata, file: filename, status: plan.truncated ? 'partial' : 'complete',
+    byteLength: result.bytes.length, captureMethod, clip: plan.clip,
+    documentHeight: plan.documentHeight, truncated: plan.truncated,
+    imageWidth: result.width, imageHeight: result.height,
+    layoutContentSize: content || null
   };
 }
 
 const baseScorePage = scorePage;
 scorePage = function scorePageWithResponsiveFindings(page) {
   const result = baseScorePage(page);
-  const shots = page.screenshots || [];
+  const shots = page.screenshotAttempts || page.screenshots || [];
   const overflowShots = shots.filter((shot) => shot.responsiveAudit?.hasHorizontalOverflow);
   const mismatches = shots.filter((shot) => shot.viewportMismatch?.width || shot.viewportMismatch?.height);
 
@@ -205,7 +246,7 @@ buildTopIssues = function buildTopIssuesWithResponsiveFindings(pages) {
   const base = baseBuildTopIssues(pages);
   const responsive = [];
   for (const page of pages) {
-    for (const shot of page.screenshots || []) {
+    for (const shot of page.screenshotAttempts || page.screenshots || []) {
       if (shot.responsiveAudit?.hasHorizontalOverflow) {
         responsive.push({ severity:'serious', type:'responsive', title:'Horizontal overflow', page:page.url, detail:`${shot.profile}: document exceeds viewport by ${shot.responsiveAudit.horizontalOverflowPx}px` });
       }
