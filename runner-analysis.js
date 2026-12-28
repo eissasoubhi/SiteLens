@@ -114,53 +114,6 @@ function isPng(bytes) {
   return bytes?.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
 }
 
-async function captureScreenshot(profile, folder) {
-  await applyViewport(profile);
-  await primeLazyContent();
-  await sleep(Math.min(500, Math.max(120, Math.round(config.settleMs / 3))));
-  const info = await pageInfo();
-
-  let shot = null;
-  let layout = null;
-  let captureMethod = 'layout-metrics-clip';
-  try {
-    layout = await command('Page.getLayoutMetrics');
-    const content = layout?.cssContentSize || layout?.contentSize;
-    const width = Math.max(1, Math.ceil(content?.width || info.document.width || info.viewport.width));
-    const height = Math.max(1, Math.ceil(content?.height || info.document.height || info.viewport.height));
-    shot = await command('Page.captureScreenshot', {
-      format: 'png',
-      fromSurface: true,
-      captureBeyondViewport: true,
-      optimizeForSpeed: false,
-      clip: { x: 0, y: 0, width, height, scale: 1 }
-    });
-  } catch (firstError) {
-    captureMethod = 'capture-beyond-viewport-fallback';
-    report.errors.push({ page:safeUrl(info.href || ''), type:'screenshot-retry', profile:profile.id, message:redactText(firstError?.message || String(firstError)) });
-    await sleep(250);
-    shot = await command('Page.captureScreenshot', { format:'png', fromSurface:true, captureBeyondViewport:true, optimizeForSpeed:false });
-  }
-
-  if (!shot?.data) throw new Error(`Chrome did not return screenshot data for ${profile.id}`);
-  const bytes = base64ToBytes(shot.data);
-  if (!isPng(bytes)) throw new Error(`Invalid PNG returned by Chrome for ${profile.id}`);
-
-  const filename = `${folder}/screenshots/${profile.id}.png`;
-  zip.add(filename, bytes);
-  stats.captures += 1;
-  return {
-    file: filename,
-    profile: profile.id,
-    label: profile.label,
-    byteLength: bytes.length,
-    captureMethod,
-    viewport: info.viewport,
-    document: info.document,
-    layoutContentSize: layout?.cssContentSize || layout?.contentSize || null
-  };
-}
-
 function consoleSummary(items) {
   const errors = items.filter((x) => x.level === 'error' || x.kind === 'exception').length;
   const warnings = items.filter((x) => x.level === 'warning' || x.level === 'warn').length;
