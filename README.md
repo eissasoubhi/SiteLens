@@ -24,7 +24,7 @@ Discovery happens before responsive viewport changes, so a mobile layout cannot 
 
 For every successfully audited route, SiteLens can collect:
 
-- full-page PNG screenshots for Desktop `1440×900`, Tablet `768×1024` and Mobile `390×844` in Full mode;
+- bounded PNG screenshots for Desktop `1440×900`, Tablet `768×1024` and Mobile `390×844` in Full mode;
 - browser console errors, exceptions and warnings;
 - network metadata (status, duration, resource type, transfer size and failures);
 - Performance API/CDP metrics, observed LCP/CLS, FCP, TTFB and long tasks;
@@ -32,9 +32,9 @@ For every successfully audited route, SiteLens can collect:
 - semantic DOM information: headings, landmarks, links, buttons, forms (without values), images and overflow signals;
 - design-system signals such as colors, typography, spacing, radii, shadows, CSS variables and media queries.
 
-Screenshots are captured with Chrome DevTools Protocol using `Page.getLayoutMetrics` + `Page.captureScreenshot` and an explicit full-content clip. A fallback capture is retried if the first method fails. Each image is validated as PNG before it is added to the archive.
+Screenshots use explicit viewport-width clips through Chrome DevTools Protocol. Short pages are captured in full; long pages are sampled from the top (maximum 2,400 CSS px, 4,096 device px per dimension and 6 million device pixels per image, accounting for DPR). A failed capture retries once with a smaller, bounded viewport clip. PNGs are checked before export, with an 8 MiB per-image limit and 96 MiB retained screenshot budget per diagnostic. These limits reduce memory pressure; they are not a guarantee against Chrome crashes or a bound on all diagnostic data. Lazy scrolling is also bounded.
 
-The archive contains `global/screenshots.json`, which lists every expected image with its page, viewport, file path and byte size. Missing screenshots therefore cannot disappear silently.
+The archive contains `global/screenshots.json` with captured images, every attempted profile, explicit complete/partial/skipped/failed status, clip dimensions and capture limits. The report labels partial images; remaining routes and non-visual diagnostics still run when a screenshot is skipped or fails.
 
 ## Diagnostic archive
 
