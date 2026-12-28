@@ -85,15 +85,19 @@ function markdownForPage(page) {
     ''
   ];
 
-  const responsive = (page.screenshots || []).map((shot) => ({
+  const responsive = (page.screenshotAttempts || page.screenshots || []).map((shot) => ({
     profile: shot.profile,
+    status: shot.status,
+    reason: shot.reason,
+    clip: shot.clip,
+    documentHeight: shot.documentHeight,
     overflow: shot.responsiveAudit?.horizontalOverflowPx || 0,
     mismatch: Boolean(shot.viewportMismatch?.width || shot.viewportMismatch?.height)
   }));
   if (responsive.length) {
     lines.push('## Responsive', '');
     for (const shot of responsive) {
-      lines.push(`- ${shot.profile}: horizontal overflow ${shot.overflow}px${shot.mismatch ? ' · viewport mismatch' : ''}`);
+      lines.push(`- ${shot.profile}: horizontal overflow ${shot.overflow}px${shot.mismatch ? ' · viewport mismatch' : ''}${shot.status === 'partial' ? ` · partial: ${shot.clip?.height}px of ${shot.documentHeight}px` : shot.status && shot.status !== 'complete' ? ` · ${shot.status}: ${redactText(shot.reason || '')}` : ''}`);
     }
     lines.push('');
   }
@@ -120,8 +124,9 @@ function enhancedZipDashboard() {
     const shots = (page.screenshots || []).map((shot) => `
       <figure class="shot">
         <a href="../${exportHtmlEscape(shot.file)}"><img loading="lazy" src="../${exportHtmlEscape(shot.file)}" alt="${exportHtmlEscape((page.title || page.url) + ' · ' + shot.label)}"></a>
-        <figcaption>${exportHtmlEscape(shot.label || shot.profile)}${shot.responsiveAudit?.horizontalOverflowPx ? ` · overflow +${shot.responsiveAudit.horizontalOverflowPx}px` : ''}</figcaption>
+        <figcaption>${exportHtmlEscape(shot.label || shot.profile)}${shot.truncated ? ` · Partial: ${shot.clip?.height}px / ${shot.documentHeight}px` : ''}${shot.responsiveAudit?.horizontalOverflowPx ? ` · overflow +${shot.responsiveAudit.horizontalOverflowPx}px` : ''}</figcaption>
       </figure>`).join('');
+    const omitted = (page.screenshotAttempts || []).filter(shot => !shot.file).map(shot => `<p class="no-shot">${exportHtmlEscape(shot.label || shot.profile)} · ${exportHtmlEscape(shot.status)}: ${exportHtmlEscape(shot.reason || '')}</p>`).join('');
     const reasons = Object.entries(page.score?.reasons || {})
       .flatMap(([category, items]) => (items || []).map((item) => `${category}: ${item.reason}${item.detail ? ` — ${item.detail}` : ''}`))
       .slice(0, 4);
@@ -129,7 +134,7 @@ function enhancedZipDashboard() {
     const findings = [...reasons, ...a11y].slice(0, 5);
     return `<article class="page-card">
       <div class="copy"><div class="row"><strong>${exportHtmlEscape(page.title || '(sans titre)')}</strong><b>${page.score?.scores?.overall ?? '—'}</b></div><a href="${exportHtmlEscape(page.url)}">${exportHtmlEscape(page.url)}</a><p>${exportHtmlEscape(findings.join(' · ') || 'No scored issue detected')}</p></div>
-      <div class="shots">${shots || '<div class="no-shot">No screenshot</div>'}</div>
+      <div class="shots">${shots}${omitted}${!shots && !omitted ? '<div class="no-shot">No screenshot</div>' : ''}</div>
     </article>`;
   }).join('\n');
 
@@ -138,7 +143,7 @@ function enhancedZipDashboard() {
   <h1>${exportHtmlEscape(report.project.name || 'Site')} — ${exportHtmlEscape(report.diagnosticId)}</h1><p class="meta">${exportHtmlEscape(report.mode.toUpperCase())} · ${exportHtmlEscape(report.startedAt)} · ${exportHtmlEscape(report.origin)}</p>
   <p class="privacy"><strong>Privacy:</strong> textual metadata redacts common e-mail/API-key patterns and external discovery paths. Screenshots can still contain visible sensitive information and must be reviewed before sharing.</p>
   <div class="scores">${['overall','ui','performance','accessibility','console','network'].map((key) => `<div class="score"><span>${key}</span><b>${report.scores[key] ?? '—'}</b></div>`).join('')}</div>
-  <p><strong>${report.summary.pagesVisited}</strong> pages · <strong>${report.summary.captures}</strong> screenshots · <strong>${report.summary.consoleErrors}</strong> scored JS errors · <strong>${report.summary.failedRequests}</strong> failed requests · <strong>${report.summary.accessibilityViolations}</strong> accessibility findings</p>
+  <p><strong>${report.summary.pagesVisited}</strong> pages · <strong>${report.summary.captures}</strong> screenshots (${report.summary.partialScreenshots || 0} partial, ${report.summary.skippedScreenshots || 0} skipped, ${report.summary.failedScreenshots || 0} failed) · <strong>${report.summary.consoleErrors}</strong> scored JS errors · <strong>${report.summary.failedRequests}</strong> failed requests · <strong>${report.summary.accessibilityViolations}</strong> accessibility findings</p>
   <div class="grid">${cards}</div></main></body></html>`;
 }
 
