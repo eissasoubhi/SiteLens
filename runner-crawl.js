@@ -1,7 +1,7 @@
 async function auditOnePage(url, index, { navigate = true } = {}) {
   const pageId = `PAGE-${String(index).padStart(3,'0')}`;
   const folder = `pages/${String(index).padStart(3,'0')}__${slugForUrl(url)}`;
-  const page = { pageId, url:safeUrl(url), finalUrl:null, title:'', screenshots:[], files:{}, error:null };
+  const page = { pageId, url:safeUrl(url), finalUrl:null, title:'', screenshots:[], screenshotAttempts:[], files:{}, error:null };
   report.pages.push(page);
   $('current').textContent = url;
   log('page', url);
@@ -67,11 +67,19 @@ async function auditOnePage(url, index, { navigate = true } = {}) {
       if (stopped) break;
       try {
         const shot = await captureScreenshot(profile, folder);
-        page.screenshots.push(shot);
-        log('capture', `${profile.label} — ${url}`, 'ok');
+        page.screenshotAttempts.push(shot);
+        if (shot.file) {
+          page.screenshots.push(shot);
+          log('capture', `${profile.label} — ${url}${shot.truncated ? ' — capture partielle' : ''}`, 'ok');
+        } else {
+          if (shot.status === 'failed') stats.errors += 1;
+          report.errors.push({ pageId, url:safeUrl(url), type:`screenshot-${shot.status}`, profile:profile.id, message:shot.reason });
+          log('capture', `${profile.label} — ${url} — ${shot.reason}`, 'fail');
+        }
       } catch (error) {
         stats.errors += 1;
         const detail = redactText(error?.message || String(error));
+        page.screenshotAttempts.push({ profile:profile.id, label:profile.label, status:'failed', reason:detail, file:null });
         report.errors.push({ pageId, url:safeUrl(url), type:'screenshot-failed', profile:profile.id, message:detail });
         log('capture', `${profile.label} — ${url} — ${detail}`, 'fail');
       }
@@ -285,6 +293,10 @@ async function finalize(crawlState = {}) {
 
   const routes = report.pages.map((p)=>({pageId:p.pageId,url:p.url,finalUrl:p.finalUrl,title:p.title,score:p.score?.scores?.overall ?? null,screenshots:p.screenshots?.length||0,error:p.error}));
   const screenshotsGlobal = report.pages.flatMap(p => (p.screenshots || []).map(s => ({ pageId:p.pageId, url:p.url, title:p.title, ...s })));
+  const screenshotAttempts = report.pages.flatMap(p => (p.screenshotAttempts || []).map(s => ({ pageId:p.pageId, url:p.url, ...s })));
+  report.summary.partialScreenshots = screenshotAttempts.filter(s => s.status === 'partial').length;
+  report.summary.skippedScreenshots = screenshotAttempts.filter(s => s.status === 'skipped').length;
+  report.summary.failedScreenshots = screenshotAttempts.filter(s => s.status === 'failed').length;
   const consoleGlobal = { errors:report.summary.consoleErrors,warnings:report.summary.consoleWarnings,pages:report.pages.map(p=>({pageId:p.pageId,url:p.url,...p.consoleSummary})) };
   const networkGlobal = { requests:report.summary.networkRequests,failed:report.summary.failedRequests,pages:report.pages.map(p=>({pageId:p.pageId,url:p.url,...p.networkSummary})) };
   const a11yGlobal = { violations:report.summary.accessibilityViolations,pages:report.pages.map(p=>({pageId:p.pageId,url:p.url,summary:p.accessibility?.summary||null})) };
@@ -297,7 +309,7 @@ async function finalize(crawlState = {}) {
   zip.add('summary.json', JSON.stringify({ diagnosticId:report.diagnosticId,parentDiagnosticId:report.parentDiagnosticId,summary:report.summary,scores:report.scores,topIssues:report.topIssues,errors:report.errors }, null, 2));
   zip.add('global/routes.json', JSON.stringify(routes, null, 2));
   zip.add('global/discovery.json', JSON.stringify({ ...report.discovery, remainingQueue:report.remainingQueue }, null, 2));
-  zip.add('global/screenshots.json', JSON.stringify({ total:screenshotsGlobal.length, screenshots:screenshotsGlobal }, null, 2));
+  zip.add('global/screenshots.json', JSON.stringify({ total:screenshotsGlobal.length, screenshots:screenshotsGlobal, attempts:screenshotAttempts, limits:SCREENSHOT_LIMITS }, null, 2));
   zip.add('global/console-summary.json', JSON.stringify(consoleGlobal, null, 2));
   zip.add('global/network-summary.json', JSON.stringify(networkGlobal, null, 2));
   zip.add('global/accessibility-summary.json', JSON.stringify(a11yGlobal, null, 2));
